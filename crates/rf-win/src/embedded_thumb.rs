@@ -10,11 +10,12 @@
 //! or a Canon CR3 (`handles`). Of the previews named, the smallest one that is still at least as large as the size asked for. A preview smaller
 //! than `MIN_SIDE` is never taken: the 160 x 120 thumbnail of the EXIF block is drawn with black bars by many cameras. When there
 //! is no such preview, or anything about the file is not as expected, the answer is `None` and the shell makes the thumbnail as
-//! before. The picture is turned upright by the orientation the file's own first directory states, as the shell does.
+//! before. The picture is turned upright by the orientation the file's own first directory states, as the shell does. A CR3 shot
+//! with HDR PQ keeps HEVC pictures instead of JPEGs; Windows' HEIF codec decodes those (`hevc_thumbnail`).
 //!
 //! NOT TRIED: cameras other than Sony (the directory layout is the standard one, but only Sony's files were at hand) and, for
-//! CR3, cameras other than a Canon EOS R5; a preview whose colours differ from the main picture's. `set_enabled(false)` (the
-//! `own_thumbnails` setting) leaves every thumbnail to the shell again.
+//! CR3, cameras other than a Canon EOS R5; a preview whose colours differ from the main picture's; a CR3's HEVC pictures on a PC
+//! without the HEVC Video Extensions. `set_enabled(false)` (the `own_thumbnails` setting) leaves every thumbnail to the shell again.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -114,7 +115,9 @@ fn read_best_preview(path: &Path, size: u32) -> Option<(Vec<u8>, u8, bool)> {
 #[cfg(not(target_os = "linux"))]
 fn thumbnail_windows(path: &Path, size: u32) -> Option<Bgra> {
     let size = size.max(16);
-    let (jpeg, orientation, raw) = read_best_preview(path, size)?;
+    let Some((jpeg, orientation, raw)) = read_best_preview(path, size) else {
+        return hevc_thumbnail(path, size);
+    };
     let dng = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("dng"));
     // (a broken preview must not take the worker down: a decoder's panic is an answer of "none" here)
     std::panic::catch_unwind(move || {
@@ -205,6 +208,20 @@ struct Previews {
     orientation: u8,
     /// A JPEG's own width and height: its previews are checked against them. `None` for a RAW file.
     main: Option<(u32, u32)>,
+    /// A CR3's HEVC pictures (shot with HDR PQ), taken when no JPEG fits.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    hevc: Vec<Hevc>,
+}
+
+/// An HEVC picture of a CR3: where its boxes begin in the file, their length, and the size the camera states (the picture itself is
+/// coded a little larger, see `hevc_thumbnail`).
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+struct Hevc {
+    at: u64,
+    len: usize,
+    width: u32,
+    height: u32,
 }
 
 /// Whether a preview has the proportions of the picture it stands for (within 2 %).
@@ -259,12 +276,12 @@ fn previews(head: &[u8]) -> Option<Previews> {
             i += 2 + len;
         }
         // (a picture whose size was not found in the head cannot be checked against its previews: left to the shell)
-        return (!jpegs.is_empty() && main.is_some()).then_some(Previews { jpegs, orientation, main });
+        return (!jpegs.is_empty() && main.is_some()).then_some(Previews { jpegs, orientation, main, hevc: Vec::new() });
     }
     if head.starts_with(b"II\x2a\0") || head.starts_with(b"MM\0\x2a") {
         let mut jpegs: Vec<(u64, usize)> = tiff_jpegs(head).into_iter().map(|(o, l)| (o as u64, l)).collect();
         jpegs.extend(cr2_preview(head));
-        return (!jpegs.is_empty()).then(|| Previews { jpegs, orientation: tiff_orientation(head).unwrap_or(1), main: None });
+        return (!jpegs.is_empty()).then(|| Previews { jpegs, orientation: tiff_orientation(head).unwrap_or(1), main: None, hevc: Vec::new() });
     }
     if head.get(4..12) == Some(b"ftypcrx ") {
         return cr3_previews(head);
@@ -302,17 +319,21 @@ pub(crate) fn cr3_directories(head: &[u8]) -> Option<(&[u8], &[u8])> {
 // about 95 KB into the file, inside `HEAD`. The layout is the one https://github.com/lclevy/canon_cr3 describes.
 fn cr3_previews(head: &[u8]) -> Option<Previews> {
     let to = |b: &IsoBox| b.end.min(head.len() as u64) as usize;
-    let (mut jpegs, mut orientation) = (Vec::new(), 1);
+    let (mut jpegs, mut hevc, mut orientation) = (Vec::new(), Vec::new(), 1);
     for top in iso_boxes(head, 0, head.len()) {
         let uuid = head.get(top.body..top.body + 16);
         match &top.kind {
             b"moov" => {
                 for canon in iso_boxes(head, top.body, to(&top)) {
-                    if &canon.kind == b"uuid"
-                        && head.get(canon.body..canon.body + 16) == Some(&CR3_CANON_UUID[..])
-                        && let Some(cmt1) = iso_boxes(head, canon.body + 16, to(&canon)).into_iter().find(|b| &b.kind == b"CMT1")
-                    {
-                        orientation = tiff_orientation(&head[cmt1.body..to(&cmt1)]).unwrap_or(1);
+                    if &canon.kind == b"uuid" && head.get(canon.body..canon.body + 16) == Some(&CR3_CANON_UUID[..]) {
+                        for inner in iso_boxes(head, canon.body + 16, to(&canon)) {
+                            match &inner.kind {
+                                b"CMT1" => orientation = tiff_orientation(&head[inner.body..to(&inner)]).unwrap_or(1),
+                                // (with HDR PQ the THMB is a 320 x 214 HEVC picture; otherwise a 160 x 120 JPEG, too small to use)
+                                b"THMB" => hevc.extend(cr3_hevc(head, inner.body, inner.end)),
+                                _ => {}
+                            }
+                        }
                     }
                 }
             }
@@ -326,6 +347,8 @@ fn cr3_previews(head: &[u8]) -> Option<Previews> {
                 // (the JPEG has to begin where it should and end inside its box)
                 if head.get(at..).is_some_and(|j| j.starts_with(&[0xFF, 0xD8])) && at as u64 + len as u64 <= prvw.end.min(top.end) {
                     jpegs.push((at as u64, len));
+                } else {
+                    hevc.extend(cr3_hevc(head, prvw.body, prvw.end.min(top.end)));
                 }
             }
             // (the picture data: nothing that names a preview comes after it)
@@ -333,7 +356,145 @@ fn cr3_previews(head: &[u8]) -> Option<Previews> {
             _ => {}
         }
     }
-    (!jpegs.is_empty()).then_some(Previews { jpegs, orientation, main: None })
+    (!jpegs.is_empty() || !hevc.is_empty()).then_some(Previews { jpegs, orientation, main: None, hevc })
+}
+
+/// The HEVC picture of a CR3's THMB or PRVW box whose contents begin at `body` and whose box ends at `end`: a box of the second
+/// version, written with HDR PQ, holds the version, 2 bytes, the width and height, 2 bytes, the picture's length, then the picture,
+/// which begins with a `CISZ` box. `None` for a box of the first version (a JPEG) or one that is not as expected.
+fn cr3_hevc(head: &[u8], body: usize, end: u64) -> Option<Hevc> {
+    let f = head.get(body..body + 16)?;
+    let be16 = |i: usize| u16::from_be_bytes([f[i], f[i + 1]]) as u32;
+    let (at, len) = (body + 16, u32::from_be_bytes([f[12], f[13], f[14], f[15]]) as usize);
+    let (width, height) = (be16(6), be16(8));
+    (f[0] == 1 && width > 0 && height > 0 && head.get(at + 4..at + 8) == Some(b"CISZ") && at as u64 + len as u64 <= end)
+        .then_some(Hevc { at: at as u64, len, width, height })
+}
+
+/// The thumbnail from a CR3's HEVC picture: the smallest one at least as large as asked, decoded by Windows' HEIF codec.
+///
+/// WHY. A CR3 shot with HDR PQ keeps no JPEG at all: its PRVW (1620 x 1080) and THMB (320 x 214) pictures are HEVC, 4:2:2 at 10
+/// bits in BT.2020 with the PQ curve, so `cr3_previews` found nothing to read and every such file was left to the shell, which gave
+/// no thumbnail (59 files of an EOS R5, 2026-12-23). Each picture carries the parts of a HEIF picture (`hvcC`, `colr`, `pixi`, and
+/// the coded picture in `IMGD`), so they are put into a HEIF file in memory (`heif_of`) that Windows' HEIF decoder reads; it also
+/// brings the PQ picture down to the ordinary range. Without the HEIF and HEVC Video Extensions there is no decoder and the answer is
+/// `None`: the shell's thumbnail, as before. Measured on the same files (file already read once): about 45 ms from the THMB, which
+/// serves sizes up to 320, and 180 to 210 ms from the PRVW; nearly all of it is the codec's decoding.
+#[cfg(not(target_os = "linux"))]
+fn hevc_thumbnail(path: &Path, size: u32) -> Option<Bgra> {
+    // (only a CR3 keeps such pictures: no other file's head is read a second time)
+    if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("cr3")) {
+        return None;
+    }
+    let mut file = File::open(path).ok()?;
+    let total = file.metadata().ok()?.len();
+    let mut head = vec![0u8; HEAD.min(total as usize)];
+    file.read_exact(&mut head).ok()?;
+    let found = previews(&head)?;
+    let pick = found
+        .hevc
+        .iter()
+        .filter(|p| p.width.max(p.height) >= size.max(MIN_SIDE) && p.len <= MAX_BYTES && p.at.checked_add(p.len as u64).is_some_and(|e| e <= total))
+        .min_by_key(|p| p.width.max(p.height))?;
+    let mut picture = vec![0u8; pick.len];
+    file.seek(SeekFrom::Start(pick.at)).ok()?;
+    file.read_exact(&mut picture).ok()?;
+    let rgba = decode_heif(&heif_of(&picture)?, pick.width, pick.height, size)?;
+    let mut img = image::DynamicImage::ImageRgba8(rgba);
+    if let Some(o) = image::metadata::Orientation::from_exif(found.orientation) {
+        img.apply_orientation(o);
+    }
+    Some(crate::look::decode::bgra_within(img.into_rgba8(), size))
+}
+
+/// A HEIF file of one picture from the boxes a CR3 keeps it in (`CISZ`, `hvcC`, `colr`, `pixi`, `IMGD`): `hvcC`, `colr` and `pixi`
+/// become the picture's properties as they are, `CISZ`'s coded size its `ispe`, and what `IMGD` holds its data. `None` when the
+/// decoder's settings, the coded size or the coded picture is missing.
+#[cfg(any(test, not(target_os = "linux")))]
+fn heif_of(picture: &[u8]) -> Option<Vec<u8>> {
+    let boxes = iso_boxes(picture, 0, picture.len());
+    let contents = |kind: &[u8; 4]| boxes.iter().find(|b| &b.kind == kind && b.end <= picture.len() as u64).map(|b| &picture[b.body..b.end as usize]);
+    let be32 = |b: &[u8], i: usize| b.get(i..i + 4).map(|v| u32::from_be_bytes([v[0], v[1], v[2], v[3]]));
+    let cisz = contents(b"CISZ")?;
+    let (coded_w, coded_h) = (be32(cisz, 4)?, be32(cisz, 8)?);
+    // (IMGD: the coded picture's length, then the picture, its units each after a 4-byte length as `hvcC` says)
+    let imgd = contents(b"IMGD")?;
+    let data = imgd.get(4..4 + be32(imgd, 0)? as usize)?;
+    let mut properties = vec![heif_box(b"hvcC", contents(b"hvcC")?), heif_full_box(b"ispe", 0, &[coded_w.to_be_bytes(), coded_h.to_be_bytes()].concat())];
+    for kind in [b"colr", b"pixi"] {
+        properties.extend(contents(kind).map(|c| heif_box(kind, c)));
+    }
+    // (each property of the picture by its place in `ipco`, counted from 1; only the decoder's settings are marked essential)
+    let mut ipma = [1u32.to_be_bytes().as_slice(), &1u16.to_be_bytes(), &[properties.len() as u8]].concat();
+    ipma.extend((1..=properties.len() as u8).map(|i| if i == 1 { 0x80 | i } else { i }));
+    let ftyp = heif_box(b"ftyp", b"heic\0\0\0\0mif1heic");
+    let meta = |offset: u32| {
+        let iloc = [&[0x44, 0][..], &1u16.to_be_bytes(), &1u16.to_be_bytes(), &0u16.to_be_bytes(), &1u16.to_be_bytes(), &offset.to_be_bytes(), &(data.len() as u32).to_be_bytes()].concat();
+        let infe = heif_full_box(b"infe", 2, &[&1u16.to_be_bytes()[..], &0u16.to_be_bytes(), b"hvc1", &[0]].concat());
+        let body = [
+            heif_full_box(b"hdlr", 0, &[&[0u8; 4][..], b"pict", &[0; 13]].concat()),
+            heif_full_box(b"pitm", 0, &1u16.to_be_bytes()),
+            heif_full_box(b"iloc", 0, &iloc),
+            heif_full_box(b"iinf", 0, &[&1u16.to_be_bytes()[..], &infe].concat()),
+            heif_box(b"iprp", &[heif_box(b"ipco", &properties.concat()), heif_full_box(b"ipma", 0, &ipma)].concat()),
+        ];
+        heif_full_box(b"meta", 0, &body.concat())
+    };
+    // (the data's place in the file follows `meta`, whose length does not depend on it)
+    let offset = (ftyp.len() + meta(0).len() + 8) as u32;
+    Some([ftyp, meta(offset), heif_box(b"mdat", data)].concat())
+}
+
+#[cfg(any(test, not(target_os = "linux")))]
+fn heif_box(kind: &[u8; 4], contents: &[u8]) -> Vec<u8> {
+    [&((contents.len() + 8) as u32).to_be_bytes()[..], kind, contents].concat()
+}
+
+/// A box with a version and (zero) flags before its contents.
+#[cfg(any(test, not(target_os = "linux")))]
+fn heif_full_box(kind: &[u8; 4], version: u8, contents: &[u8]) -> Vec<u8> {
+    heif_box(kind, &[&[version, 0, 0, 0][..], contents].concat())
+}
+
+/// A HEIF file decoded by Windows (WIC), the coded picture's filler edge cut off to `width` x `height` (the picture is coded in whole
+/// blocks: 1664 x 1088 for 1620 x 1080), shrunk to `size` on its long side. `None` without a decoder for it.
+#[cfg(not(target_os = "linux"))]
+fn decode_heif(heif: &[u8], width: u32, height: u32, size: u32) -> Option<image::RgbaImage> {
+    use windows::Win32::Graphics::Imaging::*;
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    use windows::core::Interface;
+    crate::shell::ensure_com();
+    unsafe {
+        let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let stream = f.CreateStream().ok()?;
+        stream.InitializeFromMemory(heif).ok()?;
+        let dec = f.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
+        let frame = dec.GetFrame(0).ok()?;
+        let (mut fw, mut fh) = (0u32, 0u32);
+        frame.GetSize(&mut fw, &mut fh).ok()?;
+        let (w, h) = (width.min(fw), height.min(fh));
+        let clip = f.CreateBitmapClipper().ok()?;
+        clip.Initialize(&frame, &WICRect { X: 0, Y: 0, Width: w as i32, Height: h as i32 }).ok()?;
+        // (the decoder gives 16-bit floating-point light; shrunk before it is turned into 8 bits, fewer pixels go through that,
+        // 10 to 20 % sooner, and they are averaged while the light is still linear)
+        let mut src: IWICBitmapSource = clip.cast().ok()?;
+        let scale = (size as f64 / w.max(h) as f64).min(1.0);
+        let (nw, nh) = (((w as f64 * scale).round() as u32).max(1), ((h as f64 * scale).round() as u32).max(1));
+        if (nw, nh) != (w, h) {
+            let scaler = f.CreateBitmapScaler().ok()?;
+            scaler.Initialize(&src, nw, nh, WICBitmapInterpolationModeFant).ok()?;
+            src = scaler.cast().ok()?;
+        }
+        let conv = f.CreateFormatConverter().ok()?;
+        conv.Initialize(&src, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+        let src: IWICBitmapSource = conv.cast().ok()?;
+        let mut data = vec![0u8; (nw * nh * 4) as usize];
+        src.CopyPixels(std::ptr::null(), nw * 4, &mut data).ok()?;
+        for px in data.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+        image::RgbaImage::from_raw(nw, nh, data)
+    }
 }
 
 // DirectLook chooses a larger minimum size than thumbnails. Share the PRVW ranges and CMT1
@@ -716,6 +877,85 @@ mod tests {
         assert!(previews(&long).is_none());
         let found = previews(&file).unwrap();
         assert_eq!((found.jpegs.len(), found.orientation), (1, 6));
+    }
+
+    /// The boxes a CR3 shot with HDR PQ keeps one HEVC picture in, its coded units made up.
+    fn hevc_picture(coded: (u32, u32), units: &[u8]) -> Vec<u8> {
+        let cisz = [&[0u8; 4][..], &coded.0.to_be_bytes(), &coded.1.to_be_bytes()].concat();
+        let imgd = [&(units.len() as u32).to_be_bytes()[..], units].concat();
+        [iso_box(b"CISZ", &cisz), iso_box(b"hvcC", b"settings"), iso_box(b"colr", b"nclx\0\x09\0\x10\0\x09\x80"), iso_box(b"pixi", &[0, 0, 0, 0, 3, 10, 10, 10]), iso_box(b"IMGD", &imgd)]
+            .concat()
+    }
+
+    /// A THMB or PRVW box of the second version: the picture's stated size and length, then the picture.
+    fn hevc_box(kind: &[u8; 4], (w, h): (u16, u16), picture: &[u8]) -> Vec<u8> {
+        let fields = [&[1, 0, 0, 0, 0, 2][..], &w.to_be_bytes(), &h.to_be_bytes(), &[0xff, 0xff], &(picture.len() as u32).to_be_bytes()].concat();
+        iso_box(kind, &[&fields[..], picture].concat())
+    }
+
+    /// A CR3 as an EOS R5 writes it with HDR PQ: orientation 8, a 320 x 214 HEVC THMB beside CMT1 and a 1620 x 1080 HEVC PRVW.
+    fn cr3_hdr() -> Vec<u8> {
+        let thmb = hevc_box(b"THMB", (320, 214), &hevc_picture((320, 256), b"\0\0\0\x03\x26\x01a"));
+        let canon = [&CR3_CANON_UUID[..], &iso_box(b"CMT1", &tiff_naming(8, 0, 0)), &thmb].concat();
+        let prvw = hevc_box(b"PRVW", (1620, 1080), &hevc_picture((1664, 1088), b"\0\0\0\x05\x26\x01abc"));
+        let preview = [&CR3_PREVIEW_UUID[..], &[0, 0, 0, 0, 0, 0, 0, 1], &prvw].concat();
+        [iso_box(b"ftyp", b"crx \0\0\0\x01crx isom"), iso_box(b"moov", &iso_box(b"uuid", &canon)), iso_box(b"uuid", &preview), iso_box(b"mdat", &[0; 4096])]
+            .concat()
+    }
+
+    /// A CR3 shot with HDR PQ has no JPEG: its THMB and PRVW HEVC pictures are found instead, with the sizes the camera states.
+    #[test]
+    fn a_cr3_shot_with_hdr_pq_names_its_hevc_pictures() {
+        let file = cr3_hdr();
+        let found = previews(&file).expect("the HEVC pictures");
+        assert!(found.jpegs.is_empty());
+        assert_eq!(found.orientation, 8);
+        assert_eq!(found.hevc.iter().map(|p| (p.width, p.height)).collect::<Vec<_>>(), [(320, 214), (1620, 1080)]);
+        for p in &found.hevc {
+            let picture = &file[p.at as usize..p.at as usize + p.len];
+            assert!(picture[4..8] == *b"CISZ" && heif_of(picture).is_some());
+        }
+
+        // a box of the first version is not one, and neither is a picture that runs past its box
+        let at = file.windows(4).position(|w| w == b"PRVW").unwrap() + 4;
+        let mut first = file.clone();
+        first[at] = 0;
+        assert_eq!(previews(&first).unwrap().hevc.len(), 1);
+        let mut long = file.clone();
+        let len = u32::from_be_bytes(long[at + 12..at + 16].try_into().unwrap());
+        long[at + 12..at + 16].copy_from_slice(&(len + 1).to_be_bytes());
+        assert_eq!(previews(&long).unwrap().hevc.len(), 1);
+    }
+
+    /// The HEIF file made of a CR3's HEVC picture holds the camera's boxes as the picture's properties and its coded units as the
+    /// data, where `iloc` says.
+    #[test]
+    fn a_hevc_picture_is_put_in_a_heif_file_as_it_is() {
+        let units = b"\0\0\0\x05\x26\x01abc";
+        let heif = heif_of(&hevc_picture((1664, 1088), units)).unwrap();
+        assert_eq!(&heif[4..12], b"ftypheic");
+        // (iloc: version and flags, sizes, item count, item, data reference, extent count, then the extent's offset and length)
+        let iloc = heif.windows(4).position(|w| w == b"iloc").unwrap() + 4;
+        let offset = u32::from_be_bytes(heif[iloc + 14..iloc + 18].try_into().unwrap()) as usize;
+        let len = u32::from_be_bytes(heif[iloc + 18..iloc + 22].try_into().unwrap()) as usize;
+        assert_eq!((&heif[offset - 4..offset], &heif[offset..offset + len]), (&b"mdat"[..], &units[..]));
+        assert_eq!(offset + len, heif.len());
+        assert!(heif.windows(16).any(|w| w == b"\0\0\0\x10hvcCsettings"));
+        let ispe = [&b"\0\0\0\x14ispe\0\0\0\0"[..], &1664u32.to_be_bytes(), &1088u32.to_be_bytes()].concat();
+        assert!(heif.windows(ispe.len()).any(|w| w == ispe));
+        // one item with four properties, the decoder's settings essential
+        assert!(heif.windows(15).any(|w| w == b"ipma\0\0\0\0\0\0\0\x01\0\x01\x04"));
+        assert!(heif.windows(4).any(|w| w == [0x81, 2, 3, 4]));
+
+        // without the decoder's settings, or with a coded picture longer than its box, there is nothing to decode
+        let mut no_settings = hevc_picture((1664, 1088), units);
+        let at = no_settings.windows(4).position(|w| w == b"hvcC").unwrap();
+        no_settings[at + 3] = b'X';
+        assert!(heif_of(&no_settings).is_none());
+        let mut long = hevc_picture((1664, 1088), units);
+        let at = long.windows(4).position(|w| w == b"IMGD").unwrap() + 4;
+        long[at + 3] += 1;
+        assert!(heif_of(&long).is_none());
     }
 
     /// A RAW-like file (a TIFF whose directory names a preview): the preview is found, shrunk to the size asked for and, with
